@@ -1,64 +1,150 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <PubSubClient.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
 #include <DHT.h>
+#include <sys/time.h>
 
-#define WIFI_SSID "TEN_WIFI"
-#define WIFI_PASS "MAT_KHAU"
-#define MQTT_HOST "192.168.0.187"
+// 1. Cấu hình Wi-Fi & MQTT Broker (điền thông số thật, KHÔNG commit lên Git)
+const char* ssid        = "YOUR_WIFI_SSID";
+const char* password    = "YOUR_WIFI_PASSWORD";
+const char* mqtt_server = "192.168.0.188"; // IP LAN của Pi: kiểm tra bằng hostname -I
+const int   mqtt_port   = 1883;
+const char* mqtt_topic  = "vehicle/01/telemetry";
+const char* device_id   = "vehicle_01";
 
+// 2. NTP (UTC). Sau này đổi sang IP của Pi khi đã cài chrony
+const char* ntpServer = "pool.ntp.org";
 
-#define DHTPIN 4
-#define DHTTYPE DHT11
-
-DHT dht(DHTPIN, DHTTYPE);
+// 3. Ngoại vi
+DHT dht(4, DHT11);
+LiquidCrystal_I2C lcd(0x27, 16, 2); // đổi 0x3F nếu mạch dùng địa chỉ này
 WiFiClient espClient;
-PubSubClient mqtt(espClient);
+PubSubClient client(espClient);
 
-void connectWiFi() {
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
+// 4. Định danh & định thời không chặn
+uint32_t boot_id = 0;
+uint32_t sequence = 0;
+unsigned long lastPublishMs = 0;
+
+// Exponential backoff: 1s -> 2s -> 4s -> ... tối đa 30s
+unsigned long lastReconnectAttempt = 0;
+unsigned long backoffMs = 1000;
+uint32_t reconnectCount = 0;
+
+// Epoch tính bằng mili giây; trả 0 nếu chưa đồng bộ NTP
+uint64_t nowEpochMs() {
+  struct timeval tv;
+  gettimeofday(&tv, nullptr);
+  if (tv.tv_sec < 1700000000) return 0;
+  return (uint64_t)tv.tv_sec * 1000ULL + tv.tv_usec / 1000;
+}
+
+void setupWiFi() {
+  lcd.setCursor(0, 0);
+  lcd.print("Ket noi Wi-Fi...");
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(ssid, password);
   while (WiFi.status() != WL_CONNECTED) {
     delay(500);
     Serial.print(".");
   }
-  Serial.println("\nWiFi OK: " + WiFi.localIP().toString());
+  Serial.println("\n[WiFi] Connected! IP: " + WiFi.localIP().toString());
 }
 
-void connectMQTT() {
-  while (!mqtt.connected()) {
-    Serial.print("Ket noi MQTT...");
-    if (mqtt.connect("esp32-node1")) {
-      Serial.println("OK");
-    } else {
-      Serial.printf("loi rc=%d, thu lai sau 2s\n", mqtt.state());
-      delay(2000);
-    }
+bool tryReconnectMQTT() {
+  String clientId = "ESP32_Vehicle01_" + String(boot_id);
+  Serial.printf("[MQTT] Dang ket noi toi %s (backoff = %lu ms)...\n", mqtt_server, backoffMs);
+  if (client.connect(clientId.c_str())) {
+    Serial.println("[MQTT] Ket noi thanh cong!");
+    backoffMs = 1000;
+    return true;
   }
+  Serial.printf("[MQTT] That bai! client.state() = %d\n", client.state());
+  backoffMs = min(backoffMs * 2, 30000UL);
+  return false;
 }
 
 void setup() {
   Serial.begin(115200);
+  Wire.begin(21, 22);
   dht.begin();
-  connectWiFi();
-  mqtt.setServer(MQTT_HOST, 1883);
+  lcd.init();
+  lcd.backlight();
+
+  randomSeed(esp_random());
+  boot_id = random(100000, 999999);
+
+  setupWiFi();
+  configTime(0, 0, ntpServer);
+
+  client.setServer(mqtt_server, mqtt_port);
+  client.setBufferSize(512);
+  lcd.clear();
 }
 
 void loop() {
-  if (WiFi.status() != WL_CONNECTED) connectWiFi();
-  if (!mqtt.connected()) connectMQTT();
-  mqtt.loop();
+  unsigned long now = millis();
 
-  float t = dht.readTemperature();
-  float h = dht.readHumidity();
-  if (!isnan(t) && !isnan(h)) {
-    char buf[16];
-    snprintf(buf, sizeof(buf), "%.1f", t);
-    mqtt.publish("sensor/esp32-1/temp", buf);
-    snprintf(buf, sizeof(buf), "%.1f", h);
-    mqtt.publish("sensor/esp32-1/humi", buf);
-    Serial.printf("Gui: %.1f C, %.1f %%\n", t, h);
-  } else {
-    Serial.println("Loi doc cam bien DHT11");
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!client.connected()) {
+      if (now - lastReconnectAttempt >= backoffMs) {
+        lastReconnectAttempt = now;
+        reconnectCount++;
+        if (tryReconnectMQTT()) lastReconnectAttempt = 0;
+      }
+    } else {
+      client.loop();
+    }
   }
-  delay(5000);
+
+  if (now - lastPublishMs >= 1000) {
+    lastPublishMs = now;
+
+    float h = dht.readHumidity();
+    float t = dht.readTemperature();
+    long rssi = WiFi.RSSI();
+
+    // Hiển thị LCD
+    lcd.setCursor(0, 0);
+    if (isnan(h) || isnan(t)) {
+      lcd.print("Loi doc DHT11!  ");
+    } else {
+      lcd.print("T:"); lcd.print(t, 1); lcd.print("C H:"); lcd.print(h, 0); lcd.print("%   ");
+    }
+    lcd.setCursor(0, 1);
+    lcd.print(client.connected() ? "MQTT:OK " : "MQTT:ERR");
+    lcd.print(" R:"); lcd.print(rssi);
+
+    // Đọc lỗi: không gửi, không tăng sequence
+    if (isnan(h) || isnan(t)) {
+      Serial.println("[SENSOR] Loi doc DHT11, bo qua mau nay");
+      return;
+    }
+
+    sequence++;
+    uint64_t ts = nowEpochMs();
+
+    char payload[256];
+    snprintf(payload, sizeof(payload),
+             "{\"device_id\":\"%s\",\"boot_id\":%lu,\"sequence\":%lu,"
+             "\"timestamp_ms\":%llu,\"uptime_ms\":%lu,"
+             "\"temperature\":%.1f,\"humidity\":%.1f,"
+             "\"rssi\":%ld,\"reconnect_count\":%lu}",
+             device_id, (unsigned long)boot_id, (unsigned long)sequence,
+             (unsigned long long)ts, now,
+             t, h, rssi, (unsigned long)reconnectCount);
+
+    if (client.connected()) {
+      if (client.publish(mqtt_topic, payload)) {
+        Serial.printf("[PUB OK] %s\n", payload);
+      } else {
+        Serial.printf("[PUB FAIL] state=%d | %s\n", client.state(), payload);
+      }
+    } else {
+      Serial.printf("[OFFLINE] Chua ket noi Broker | %s\n", payload);
+    }
+  }
 }
