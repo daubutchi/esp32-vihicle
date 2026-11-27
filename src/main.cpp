@@ -6,7 +6,7 @@
 #include <DHT.h>
 #include <sys/time.h>
 
-// 1. Cấu hình Wi-Fi & MQTT Broker (điền thông số thật, KHÔNG commit lên Git)
+// 1. Cấu hình Wi-Fi & MQTT Broker (điền thông số thật)
 const char* ssid        = "YOUR_WIFI_SSID";
 const char* password    = "YOUR_WIFI_PASSWORD";
 const char* mqtt_server = "192.168.0.188"; // IP LAN của Pi: kiểm tra bằng hostname -I
