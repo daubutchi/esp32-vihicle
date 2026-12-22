@@ -48,7 +48,7 @@ void setupWiFi() {
   WiFi.setAutoReconnect(true);
   WiFi.begin(ssid, password);
   while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
+    delay(1000);
     Serial.print(".");
   }
   Serial.println("\n[WiFi] Connected! IP: " + WiFi.localIP().toString());
